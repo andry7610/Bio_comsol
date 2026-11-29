@@ -1,5 +1,12 @@
 """biological/diffusion.py — Квазинейтральная модель Нернста-Планка.
 
+Версия: v0.9.4 (Ступень 7.2b: фиксированный заряд стенок)
+  - Новый опциональный атрибут графа: fixed_charge (массив длины N).
+    В _solve_poisson к ионному заряду добавляется заряд стенок:
+        rho = sum_k z_k * c_k + fixed_charge.
+    Обратимо-совместимо: без атрибута fixed_charge поведение
+    не меняется ни на йоту (все тесты v0.9.3 остаются зелёными).
+
 Версия: v0.9.3 (фикс CI: защита чтения граф-атрибутов)
   - node_type с НЕстроковыми значениями (массивы признаков узлов) больше
     не рушит конструктор: меткой границы считается только строка "boundary".
@@ -158,6 +165,13 @@ class BiologicalDiffusion:
         self.analyze_every = analyze_every
         self.last_analysis: AnalysisResult | None = None
 
+        # --- Фиксированный заряд стенок (Ступень 7.2b) ---
+        # Граф может нести массив заряда стенок (Кл/ед^3) по узлам.
+        # Без атрибута поведение v0.9.3 не меняется.
+        fc = getattr(graph, "fixed_charge", None)
+        self.fixed_charge = (np.zeros(self.N) if fc is None
+                             else np.asarray(fc, dtype=float))
+
     def _dirichlet_c_value(self, k, node):
         """Значение Дирихле для иона k в узле node (Ступень 3).
 
@@ -251,7 +265,8 @@ class BiologicalDiffusion:
 
     def _solve_poisson(self):
         """Самосогласованный потенциал: L * phi = +lambda * rho."""
-        rho = np.sum(self.z[:, None] * self.c, axis=0)
+        # v0.9.4: к ионному заряду добавляется фиксированный заряд стенок.
+        rho = np.sum(self.z[:, None] * self.c, axis=0) + self.fixed_charge
         rhs = self.poisson_lambda * rho
         for node in self.boundary_nodes:
             rhs[node] = self.phi_boundary.get(node, 0.0)

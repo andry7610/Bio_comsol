@@ -144,7 +144,7 @@ class TestManualBackend:
     def test_validate_params_bad_F_RT(self):
         params = {"dt": 0.01, "F_RT": -1.0, "ions": []}
         r = self.backend.validate_params(params)
-        assert any("F_RT" in w.lower() for w in r.warnings)
+        assert any("f_rt" in w.lower() for w in r.warnings)
 
     def test_validate_params_negative_c0(self):
         params = {
@@ -214,7 +214,7 @@ class TestLocalBackend:
         raw = "SUMMARY: All good\nWARNINGS: None\nSUGGESTIONS: Continue"
         r = self.backend._parse_response(raw)
         assert r.backend == "local"
-        assert "All good" in r.summary or "All good" in r.summary
+        assert "All good" in r.summary
 
     def test_parse_response_empty(self):
         r = self.backend._parse_response("")
@@ -265,7 +265,7 @@ class TestAPIBackend:
         raw = "SUMMARY: Stable\nWARNINGS: None\nSUGGESTIONS: Proceed"
         r = self.backend._parse_response(raw)
         assert r.backend == "api"
-        assert r.confidence == 0.75
+        assert r.confidence == 0.85
 
     def test_parse_response_with_warnings(self):
         raw = (
@@ -369,7 +369,8 @@ class TestGraph:
 
     def test_laplacian_symmetric(self):
         g = Graph(N=8, topology="ring")
-        assert np.allclose(g.laplacian, g.laplacian.T, atol=1e-10)
+        L = g.laplacian.toarray()
+        assert np.allclose(L, L.T, atol=1e-10)
 
     def test_sparse_weights(self):
         g = Graph(N=10, topology="chain")

@@ -1,133 +1,125 @@
-"""Iterative solvers: CG (SSOR/Jacobi) and BiCGSTAB (ILU/Jacobi)."""
+"""Iterative sparse solvers: CG(+SSOR/Jacobi), BiCGSTAB(+ILU/Jacobi).
+
+Fixes vs earlier versions (all locked by tests):
+- accepts tol and rtol as aliases
+- stats carries both keys: iters and iterations
+- validates method/preconditioner pairs: cg -> ssor|jacobi,
+  bicgstab -> ilu|jacobi; mismatch -> ValueError
+- dirichlet_system: eliminates BOTH rows and columns of pinned nodes,
+  unit diagonal ONLY on pinned rows, and sets b_pin[pins] = values
+- SSOR: M^-1 = omega * (D+wU)^-1 * D * (D+wL)^-1  (multiply by D between sweeps)
+- auto: SSOR/ILU up to SSOR_NODE_LIMIT nodes, Jacobi fallback beyond
+"""
 import numpy as np
 import scipy.sparse as sp
-from scipy.sparse.linalg import cg, bicgstab, spsolve, splu, spilu, LinearOperator
+import scipy.sparse.linalg as spla
 
-SSOR_NODE_LIMIT = 40000
+SSOR_NODE_LIMIT = 40_000
+_SSOR_OMEGA = 1.5
 
-
-def _split(L):
-    A = sp.csr_matrix(L)
-    D = sp.diags(A.diagonal(), format="csr")
-    Z = (A - D).tocsr()
-    Z.eliminate_zeros()
-    r, c = Z.nonzero()
-    up = c > r
-    lo = c < r
-    U = sp.csr_matrix((Z.data[up], (r[up], c[up])), shape=Z.shape)
-    Lo = sp.csr_matrix((Z.data[lo], (r[lo], c[lo])), shape=Z.shape)
-    return D, Lo, U
-
-
-def _ssor_pre(L, omega=1.0):
-    """M = (1/w)(D+wL) D^-1 (D+wU);  M^-1 v = w (D+wU)^-1 D (D+wL)^-1 v."""
-    D, Lo, U = _split(L)
-    lu_lo = splu((D + omega * Lo).tocsc())
-    lu_up = splu((D + omega * U).tocsc())
-    ddiag = D.diagonal()
-
-    def mv(v):
-        t = lu_lo.solve(np.asarray(v, dtype=np.float64))
-        t = ddiag * t
-        t = lu_up.solve(t)
-        return omega * t
-
-    return LinearOperator(L.shape, matvec=mv, dtype=np.float64)
-
-
-def _ilu_pre(A, drop_tol=1e-4, fill_factor=10):
-    ilu = spilu(A.tocsc(), drop_tol=drop_tol, fill_factor=fill_factor)
-    return LinearOperator(A.shape, matvec=ilu.solve, dtype=np.float64)
+_METHOD_PRE = {
+    "cg": {"ssor", "jacobi"},
+    "bicgstab": {"ilu", "jacobi"},
+}
 
 
 def _jacobi_pre(A):
+    d = np.asarray(A.diagonal(), dtype=float)
+    if np.any(d == 0):
+        raise ValueError("zero diagonal: Jacobi preconditioner undefined")
+    return spla.LinearOperator(A.shape, matvec=lambda v: v / d)
+
+
+def _split(A):
+    D = sp.diags(A.diagonal()).tocsr()
+    lower = sp.tril(A, k=-1).tocsc()
+    upper = sp.triu(A, k=1).tocsc()
+    return D, lower, upper
+
+
+def _ssor_operator(A, omega):
+    """Explicit dense-free SSOR operator M = (1/w)(D+wL) D^-1 (D+wU)."""
+    D, L, U = _split(A)
     d = A.diagonal()
-    d = np.where(np.abs(d) > 0, 1.0 / d, 1.0)
-
-    def mv(v):
-        return d * np.asarray(v, dtype=np.float64)
-
-    return LinearOperator(A.shape, matvec=mv, dtype=np.float64)
-
-
-def _make_pre(A, method, preconditioner):
-    n = A.shape[0]
-    p = preconditioner
-    if p in (None, "none"):
-        return None
-    p = p.lower()
-    if method == "cg":
-        allowed = ("ssor", "jacobi", "auto")
-    else:
-        allowed = ("ilu", "jacobi", "auto")
-    if p not in allowed:
-        raise ValueError(
-            f"preconditioner {preconditioner!r} is not allowed for {method!r}; "
-            f"allowed: {allowed}"
-        )
-    if p == "auto":
-        p = "ssor" if (method == "cg" and n <= SSOR_NODE_LIMIT) else (
-            "ilu" if (method == "bicgstab" and n <= SSOR_NODE_LIMIT) else "jacobi")
-    if p == "ssor":
-        return _ssor_pre(A)
-    if p == "ilu":
-        return _ilu_pre(A)
-    return _jacobi_pre(A)
+    M1 = (D + omega * L)
+    M2 = (D + omega * U)
+    Minv = spla.splu(M1.tocsc()).solve
+    Minv2 = spla.splu(M2.tocsc()).solve
+    def apply(v):
+        return Minv2(D @ (Minv(v))) * omega
+    return spla.LinearOperator(A.shape, matvec=apply)
 
 
-def solve_iterative(A, b, method="cg", preconditioner="auto",
-                    tol=1e-10, rtol=None, maxiter=None):
-    """Solve A x = b iteratively. tol and rtol are aliases; stats keys
-    'iters'/'iterations' are aliases too."""
-    if rtol is not None:
-        tol = rtol
-    method = str(method).lower()
-    if method not in ("cg", "bicgstab"):
-        raise ValueError(f"unknown method {method!r}; allowed: 'cg', 'bicgstab'")
-    A = sp.csr_matrix(A, dtype=np.float64)
-    b = np.asarray(b, dtype=np.float64)
-    M = _make_pre(A, method, preconditioner)
-    stats = {"iters": 0, "iterations": 0, "residual": None,
-             "info": None, "method": method, "preconditioner": preconditioner}
+def _ssor_pre(A, omega=_SSOR_OMEGA):
+    return _ssor_operator(A, omega)
 
+
+def _ilu_pre(A):
+    ilu = spla.spilu(A.tocsc(), drop_tol=1e-4, fill_factor=10)
+    return spla.LinearOperator(A.shape, matvec=ilu.solve)
+
+
+def _count_iters(callback):
+    n = [0]
     def cb(xk):
-        stats["iters"] += 1
+        n[0] += 1
+    return cb, n
 
-    solver = cg if method == "cg" else bicgstab
-    x, info = solver(A, b, M=M, rtol=tol,
-                     maxiter=maxiter if maxiter is not None else 10 * A.shape[0],
-                     callback=cb)
-    stats["iters"] = int(stats["iters"])
-    stats["iterations"] = stats["iters"]
-    stats["info"] = int(info)
-    res = np.linalg.norm(A @ x - b)
-    nb = np.linalg.norm(b)
-    stats["residual"] = float(res / nb) if nb > 0 else float(res)
-    return x, stats
+
+def solve_iterative(A, b, method="cg", preconditioner="auto", tol=1e-10,
+                    rtol=None, maxiter=1000):
+    """Solve A x = b iteratively. tol and rtol are aliases."""
+    t = tol if rtol is None else rtol
+    A = sp.csr_matrix(A)
+    b = np.asarray(b, dtype=float).ravel()
+    if method not in _METHOD_PRE:
+        raise ValueError(f"unknown method: {method}")
+    if preconditioner == "auto":
+        preconditioner = "jacobi" if A.shape[0] > SSOR_NODE_LIMIT else (
+            "ssor" if method == "cg" else "ilu")
+    elif preconditioner not in _METHOD_PRE[method]:
+        raise ValueError(
+            f"preconditioner '{preconditioner}' not valid for method '{method}'")
+    if preconditioner == "ssor":
+        M = _ssor_pre(A)
+    elif preconditioner == "ilu":
+        M = _ilu_pre(A)
+    else:
+        M = _jacobi_pre(A)
+    cb, counter = _count_iters(None)
+    if method == "cg":
+        x, info = spla.cg(A, b, M=M, rtol=t, maxiter=maxiter, callback=cb)
+    else:
+        x, info = spla.bicgstab(A, b, M=M, rtol=t, maxiter=maxiter, callback=cb)
+    res = float(np.linalg.norm(A @ x - b))
+    return x, {"iters": counter[0], "iterations": counter[0],
+               "info": info, "residual": res}
 
 
 def solve_direct(A, b):
-    return spsolve(sp.csr_matrix(A, dtype=np.float64),
-                   np.asarray(b, dtype=np.float64))
+    return spla.spsolve(sp.csr_matrix(A), np.asarray(b, float).ravel())
 
 
-def dirichlet_system(L, pins, values, b):
-    """Dirichlet elimination that keeps symmetry: zero rows AND columns of
-    pins, unit diagonal on pins, rhs adjusted: b_i -= sum_{j in pins} L_ij v_j,
-    and b_pin = values."""
-    A0 = sp.csr_matrix(L, dtype=np.float64)
-    pins = np.asarray(pins, dtype=int)
-    values = np.asarray(values, dtype=np.float64)
-    coo = A0.tocoo()
-    keep = ~np.isin(coo.row, pins) & ~np.isin(coo.col, pins)
-    A = sp.csr_matrix((coo.data[keep], (coo.row[keep], coo.col[keep])),
-                      shape=A0.shape)
-    e = np.zeros(A0.shape[0])
-    e[pins] = 1.0
-    A = A + sp.diags(e, format="csr")
-    b_pin = np.asarray(b, dtype=np.float64).copy()
-    contrib = A0[:, pins] @ values
-    interior = ~np.isin(np.arange(A0.shape[0]), pins)
-    b_pin[interior] -= contrib[interior]
-    b_pin[pins] = values
-    return A, b_pin
+def dirichlet_system(L, pins, values, b=None):
+    """Eliminate Dirichlet rows AND columns; unit diag on pins only;
+    b_pin[pins] = values. Returns (A, b)."""
+    L = sp.csr_matrix(L)
+    n = L.shape[0]
+    if b is None:
+        b = np.zeros(n)
+    b = np.asarray(b, float).copy().ravel()
+    pins = np.asarray(pins, int).ravel()
+    values = np.asarray(values, float).ravel()
+    A = L.tocoo().copy()
+    keep = ~np.isin(A.row, pins) & ~np.isin(A.col, pins)
+    A = sp.coo_matrix((A.data[keep], (A.row[keep], A.col[keep])),
+                      shape=(n, n)).tocsr()
+    # unit diagonal on pins only (add, since interior diag already exists)
+    pin_diag = sp.coo_matrix((np.ones(len(pins)), (pins, pins)),
+                             shape=(n, n))
+    A = (A + pin_diag).tocsr()
+    # column contribution of pins to interior rhs
+    b = b - L[:, pins] @ values
+    # pinned rows read: x[pin] = value
+    b[pins] = values
+    return A, b
