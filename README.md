@@ -8,7 +8,7 @@ Russian version: README.ru.md
 
 ## CI
 
-Full test run: **315 passed** (GitHub Actions, ~14 minutes).
+![Tests](https://img.shields.io/badge/tests-315%20passed-brightgreen)
 
 ## What it is
 
